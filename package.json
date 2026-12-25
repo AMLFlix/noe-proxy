@@ -1,11 +1,11 @@
 {
-  "name": "noe-ws-proxy",
-  "version": "1.0.0",
-  "type": "module",
+  "name": "noe-proxy",
+  "version": "2.0.0",
+  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "msedge-tts": "^1.2.10"
   }
 }
