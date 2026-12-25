@@ -1,98 +1,139 @@
 const http = require("http");
-const crypto = require("crypto");
-const { WebSocketServer, WebSocket } = require("ws");
+
+let MsEdgeTTS = null;
+let OUTPUT_FORMAT = null;
+try {
+  const pkg = require("msedge-tts");
+  MsEdgeTTS = pkg.MsEdgeTTS;
+  OUTPUT_FORMAT = pkg.OUTPUT_FORMAT;
+} catch (err) {
+  console.warn("[TTS] msedge-tts unavailable, clients will use Android TTS fallback:", err.message);
+}
 
 const PORT = process.env.PORT || 8080;
 const API_KEY = process.env.GEMINI_API_KEY;
-const NOE_TOKEN = process.env.NOE_TOKEN;
-const MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-3.8-live";
-const UPSTREAM =
-  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-const MAX_MESSAGE_BYTES = 1024 * 1024;
-const MAX_SESSIONS = 3;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const MAX_BODY_BYTES = 15 * 1024 * 1024; // 15MB
 
-function tokenOk(given) {
-  if (!NOE_TOKEN || !given) return false;
-  const a = crypto.createHash("sha256").update(String(given)).digest();
-  const b = crypto.createHash("sha256").update(NOE_TOKEN).digest();
-  return crypto.timingSafeEqual(a, b);
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
 }
 
-function safeClose(ws, code, reason) {
-  const valid = code === 1000 || (code >= 1008 && code <= 1014) || (code >= 3000 && code <= 4999);
+function sendJson(res, status, obj) {
+  const payload = JSON.stringify(obj);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(payload)
+  });
+  res.end(payload);
+}
+
+async function synthesizeEdgeTts(text) {
+  if (!MsEdgeTTS || !OUTPUT_FORMAT) {
+    throw new Error("msedge-tts not loaded");
+  }
+
+  const hasBurmese = /[\u1000-\u109F]/.test(text);
+  const voice = hasBurmese ? "my-MM-NilarNeural" : "en-US-AvaNeural";
+
+  const tts = new MsEdgeTTS();
+  await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+
+  return await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("TTS timeout")), 9000);
+    const result = tts.toStream(text);
+    const stream = result && result.audioStream ? result.audioStream : result;
+    const chunks = [];
+
+    stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    stream.on("end", () => {
+      clearTimeout(timer);
+      try { tts.close(); } catch (_) {}
+      const buf = Buffer.concat(chunks);
+      if (buf.length < 200) reject(new Error("Empty TTS buffer"));
+      else resolve(buf);
+    });
+    stream.on("error", (err) => {
+      clearTimeout(timer);
+      try { tts.close(); } catch (_) {}
+      reject(err);
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
   try {
-    ws.close(valid ? code : 1011, String(reason || "").slice(0, 100));
-  } catch (_) {}
-}
+    const urlPath = (req.url || "/").split("?")[0];
 
-const server = http.createServer((req, res) => {
-  const ok = req.method === "GET" && (req.url || "/").split("?")[0] === "/";
-  res.writeHead(ok ? 200 : 404, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(ok ? { ok: true, service: "noe-live-proxy" } : { error: "Not found" }));
-});
+    if (req.method === "GET" && urlPath === "/") {
+      return sendJson(res, 200, {
+        ok: true,
+        service: "noe-hybrid-proxy",
+        model: GEMINI_MODEL,
+        ttsReady: Boolean(MsEdgeTTS)
+      });
+    }
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
+    if (req.method === "POST" && urlPath === "/api/chat") {
+      if (!API_KEY) {
+        return sendJson(res, 500, { error: "GEMINI_API_KEY not configured on Railway" });
+      }
+      const rawBody = await readBody(req);
+      const targetUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(API_KEY)}`;
 
-server.on("upgrade", (req, socket, head) => {
-  const reject = (status) => {
-    socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
-    socket.destroy();
-  };
-  if ((req.url || "").split("?")[0] !== "/live") return reject("404 Not Found");
-  if (!API_KEY || !NOE_TOKEN) return reject("503 Service Unavailable");
-  if (!tokenOk(req.headers["x-noe-token"])) return reject("401 Unauthorized");
-  if (wss.clients.size >= MAX_SESSIONS) return reject("429 Too Many Requests");
-  wss.handleUpgrade(req, socket, head, (client) => wss.emit("connection", client));
-});
+      const upstream = await fetch(targetUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody
+      });
 
-wss.on("connection", (client) => {
-  const upstream = new WebSocket(`${UPSTREAM}?key=${encodeURIComponent(API_KEY)}`);
-  const pending = [];
-  let pendingBytes = 0;
-  let setupSeen = false;
+      const upstreamText = await upstream.text();
+      res.writeHead(upstream.status, { "Content-Type": "application/json; charset=utf-8" });
+      return res.end(upstreamText);
+    }
 
-  client.on("message", (data, isBinary) => {
-    let out = data;
-    let binary = isBinary;
-    if (!setupSeen) {
-      // The first message is the setup. The server decides which model is used.
+    if (req.method === "POST" && urlPath === "/api/tts") {
+      const rawBody = await readBody(req);
+      const parsed = JSON.parse(rawBody || "{}");
+      const text = String(parsed.text || "").trim();
+      if (!text) {
+        return sendJson(res, 400, { error: "Missing text" });
+      }
+
       try {
-        const msg = JSON.parse(data.toString("utf8"));
-        msg.setup.model = `models/${MODEL}`;
-        out = JSON.stringify(msg);
-        binary = false;
-        setupSeen = true;
-      } catch (_) {
-        return safeClose(client, 1008, "Bad setup");
+        const mp3Buffer = await synthesizeEdgeTts(text);
+        res.writeHead(200, {
+          "Content-Type": "audio/mpeg",
+          "Content-Length": mp3Buffer.length
+        });
+        return res.end(mp3Buffer);
+      } catch (ttsErr) {
+        console.warn("[TTS] Edge-TTS failed:", ttsErr.message);
+        return sendJson(res, 502, { error: ttsErr.message });
       }
     }
-    if (upstream.readyState === WebSocket.OPEN) {
-      upstream.send(out, { binary });
-    } else {
-      pendingBytes += out.length;
-      if (pendingBytes > 4 * MAX_MESSAGE_BYTES) return safeClose(client, 1009, "Backlog");
-      pending.push([out, binary]);
-    }
-  });
 
-  upstream.on("open", () => {
-    for (const [data, binary] of pending.splice(0)) upstream.send(data, { binary });
-  });
-  upstream.on("message", (data, isBinary) => {
-    if (client.readyState === WebSocket.OPEN) client.send(data, { binary: isBinary });
-  });
-  upstream.on("close", (code, reason) => {
-    if (code !== 1000) console.warn("[live] upstream closed", code, reason.toString());
-    safeClose(client, code, reason.toString());
-  });
-  upstream.on("error", (err) => {
-    console.error("[live] upstream error:", err.message);
-    safeClose(client, 1011, "Upstream error");
-  });
-  client.on("close", () => upstream.close());
-  client.on("error", () => upstream.close());
+    return sendJson(res, 404, { error: "Not found" });
+  } catch (err) {
+    console.error("[Server Error]", err);
+    return sendJson(res, 500, { error: err.message });
+  }
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[Noe Live Proxy] port=${PORT} model=${MODEL} auth=${NOE_TOKEN ? "on" : "NOE_TOKEN missing"}`);
+  console.log(`[Noe Hybrid Proxy] Listening on port ${PORT} | model=${GEMINI_MODEL}`);
 });
