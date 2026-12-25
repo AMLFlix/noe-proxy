@@ -2,7 +2,7 @@ import http from "http";
 import { WebSocketServer, WebSocket } from "ws";
 
 const PORT = process.env.PORT || 8080;
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || "").trim();
 
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
@@ -20,25 +20,23 @@ wss.on("connection", (clientWs, req) => {
   }
 
   const targetUrl = `wss://generativelanguage.googleapis.com${reqUrl.pathname}${reqUrl.search}`;
-  const targetWs = new WebSocket(targetUrl);
+  // IPv6 hang မဖြစ်အောင် IPv4 (family: 4) နဲ့ 10s handshake timeout သတ်မှတ်ထားသည်
+  const targetWs = new WebSocket(targetUrl, {
+    family: 4,
+    handshakeTimeout: 10000,
+  });
   const pending = [];
 
-  // Client က Ping ပို့လာရင် Pong ချက်ချင်းပြန်ပေးရန်
   clientWs.on("ping", (data) => {
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.pong(data);
-    }
+    if (clientWs.readyState === WebSocket.OPEN) clientWs.pong(data);
   });
 
-  // Railway Edge Proxy idle timeout မဖြစ်အောင် Server ဘက်က 15s တစ်ခါ ping ထိန်းထားရန်
   const heartbeat = setInterval(() => {
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.ping();
-    }
+    if (clientWs.readyState === WebSocket.OPEN) clientWs.ping();
   }, 15000);
 
   targetWs.on("open", () => {
-    console.log("[Upstream] Connected to Gemini Live");
+    console.log(`[Upstream] Connected to Gemini Live (queued=${pending.length})`);
     while (pending.length > 0) {
       const { data, isBinary } = pending.shift();
       targetWs.send(data, { binary: isBinary });
@@ -46,6 +44,9 @@ wss.on("connection", (clientWs, req) => {
   });
 
   clientWs.on("message", (data, isBinary) => {
+    if (!isBinary) {
+      console.log("[Client->Upstream] Text:", data.toString().slice(0, 120));
+    }
     if (targetWs.readyState === WebSocket.OPEN) {
       targetWs.send(data, { binary: isBinary });
     } else if (targetWs.readyState === WebSocket.CONNECTING) {
@@ -54,6 +55,10 @@ wss.on("connection", (clientWs, req) => {
   });
 
   targetWs.on("message", (data, isBinary) => {
+    const preview = data.toString("utf8").slice(0, 120);
+    if (preview.includes("setupComplete") || preview.includes("error")) {
+      console.log("[Upstream->Client]:", preview);
+    }
     if (clientWs.readyState === WebSocket.OPEN) {
       clientWs.send(data, { binary: isBinary });
     }
