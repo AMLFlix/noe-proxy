@@ -60,7 +60,7 @@ async function synthesizeEdgeTts(text) {
       clearTimeout(timer);
       try { tts.close(); } catch (_) {}
       const buf = Buffer.concat(chunks);
-      if (buf.length < 200) reject(new Error("Empty Edge-TTS buffer"));
+      if (buf.length < 800) reject(new Error(`Edge-TTS too small (${buf.length}b)`));
       else resolve(buf);
     });
     stream.on("error", (err) => {
@@ -99,7 +99,7 @@ async function synthesizeGoogleTts(text) {
     buffers.push(Buffer.from(arrBuf));
   }
   const merged = Buffer.concat(buffers);
-  if (merged.length < 200) throw new Error("Empty Google TTS audio");
+  if (merged.length < 800) throw new Error("Empty Google TTS audio");
   return merged;
 }
 
@@ -137,13 +137,16 @@ const server = http.createServer(async (req, res) => {
       if (!text) return sendJson(res, 400, { error: "Missing text" });
 
       let mp3Buffer = null;
+      let provider = "edge";
       try {
         mp3Buffer = await synthesizeEdgeTts(text);
       } catch (edgeErr) {
-        console.warn("[TTS] Edge failed, falling back to Google TTS:", edgeErr.message);
+        provider = "google";
+        console.warn("[TTS] Edge failed -> Google fallback:", edgeErr.message);
         mp3Buffer = await synthesizeGoogleTts(text);
       }
 
+      console.log(`[TTS] provider=${provider} bytes=${mp3Buffer.length}`);
       res.writeHead(200, {
         "Content-Type": "audio/mpeg",
         "Content-Length": mp3Buffer.length
