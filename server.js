@@ -1,19 +1,13 @@
 const http = require("http");
 
-let MsEdgeTTS = null;
-let OUTPUT_FORMAT = null;
-try {
-  const pkg = require("msedge-tts");
-  MsEdgeTTS = pkg.MsEdgeTTS;
-  OUTPUT_FORMAT = pkg.OUTPUT_FORMAT;
-} catch (_) {}
-
 const PORT = process.env.PORT || 8080;
 const API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GEMINI_TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts";
+const GEMINI_TTS_VOICE = process.env.GEMINI_TTS_VOICE || "Aoede";
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
 
-let edgeBlockedUntil = 0;
+let geminiTtsCooldownUntil = 0;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -42,36 +36,89 @@ function sendJson(res, status, obj) {
   res.end(payload);
 }
 
-async function synthesizeEdgeTts(text) {
-  if (!MsEdgeTTS || !OUTPUT_FORMAT) throw new Error("msedge-tts not loaded");
-  const hasBurmese = /[\u1000-\u109F]/.test(text);
-  const voice = hasBurmese ? "my-MM-NilarNeural" : "en-US-AvaNeural";
+function wrapPcmAsWav(pcmBuffer, sampleRate = 24000, channels = 1, bitsPerSample = 16) {
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const header = Buffer.alloc(44);
 
-  const tts = new MsEdgeTTS();
-  await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcmBuffer.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // Linear PCM
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcmBuffer.length, 40);
 
-  return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Edge-TTS timeout")), 2200);
-    const result = tts.toStream(text);
-    const stream = result && result.audioStream ? result.audioStream : result;
-    const chunks = [];
-    stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-    stream.on("end", () => {
-      clearTimeout(timer);
-      try { tts.close(); } catch (_) {}
-      const buf = Buffer.concat(chunks);
-      if (buf.length < 800) reject(new Error("Edge-TTS empty"));
-      else resolve(buf);
-    });
-    stream.on("error", (err) => {
-      clearTimeout(timer);
-      try { tts.close(); } catch (_) {}
-      reject(err);
-    });
-  });
+  return Buffer.concat([header, pcmBuffer]);
 }
 
-// Burmese-safe splitter: never cuts inside a Burmese syllable/combining mark
+async function synthesizeGeminiTts(text) {
+  if (!API_KEY) throw new Error("GEMINI_API_KEY missing");
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${encodeURIComponent(API_KEY)}`;
+  const payload = {
+    contents: [
+      {
+        parts: [{ text }]
+      }
+    ],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: GEMINI_TTS_VOICE
+          }
+        }
+      }
+    }
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+
+    if (!resp.ok) {
+      const errTxt = await resp.text();
+      if (resp.status === 429) {
+        geminiTtsCooldownUntil = Date.now() + 60 * 1000;
+      }
+      throw new Error(`Gemini TTS HTTP ${resp.status}: ${errTxt.slice(0, 180)}`);
+    }
+
+    const json = await resp.json();
+    const parts = json?.candidates?.[0]?.content?.parts || [];
+    const audioPart = parts.find((p) => p.inlineData && p.inlineData.data);
+    if (!audioPart) throw new Error("No inlineData audio in Gemini TTS response");
+
+    const mime = String(audioPart.inlineData.mimeType || "audio/L16;codec=pcm;rate=24000");
+    const rawBuf = Buffer.from(audioPart.inlineData.data, "base64");
+    if (rawBuf.length < 400) throw new Error("Gemini TTS returned empty audio");
+
+    if (mime.toLowerCase().includes("wav")) {
+      return { buffer: rawBuf, contentType: "audio/wav" };
+    }
+    const rateMatch = mime.match(/rate=(\d+)/i);
+    const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+    const wavBuf = wrapPcmAsWav(rawBuf, sampleRate, 1, 16);
+    return { buffer: wavBuf, contentType: "audio/wav" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function splitBurmeseSafeChunks(text, maxLen = 195) {
   const clean = text.replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return [clean];
@@ -89,11 +136,8 @@ function splitBurmeseSafeChunks(text, maxLen = 195) {
       slice.lastIndexOf(" ")
     );
     if (cut < 30) {
-      // Avoid cutting before Myanmar combining marks (U+102B..U+103F)
       cut = maxLen;
-      while (cut > 30 && /[\u102B-\u103F\u1056-\u1059]/.test(remaining[cut])) {
-        cut--;
-      }
+      while (cut > 30 && /[\u102B-\u103F\u1056-\u1059]/.test(remaining[cut])) cut--;
     } else {
       cut += 1;
     }
@@ -122,7 +166,7 @@ async function synthesizeGoogleTts(text) {
 
   const merged = Buffer.concat(buffers);
   if (merged.length < 400) throw new Error("Empty Google TTS audio");
-  return merged;
+  return { buffer: merged, contentType: "audio/mpeg" };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -134,8 +178,9 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: "noe-hybrid-proxy",
         model: GEMINI_MODEL,
-        smoothTts: true,
-        edgeSkipped: Date.now() < edgeBlockedUntil
+        ttsModel: GEMINI_TTS_MODEL,
+        ttsVoice: GEMINI_TTS_VOICE,
+        pcmWav: true
       });
     }
 
@@ -159,30 +204,29 @@ const server = http.createServer(async (req, res) => {
       const text = String(parsed.text || "").trim();
       if (!text) return sendJson(res, 400, { error: "Missing text" });
 
-      let mp3Buffer = null;
-      let provider = "google";
+      let result = null;
+      let provider = "gemini-wav";
 
-      if (MsEdgeTTS && Date.now() >= edgeBlockedUntil) {
+      if (Date.now() >= geminiTtsCooldownUntil) {
         try {
-          mp3Buffer = await synthesizeEdgeTts(text);
-          provider = "edge";
-        } catch (edgeErr) {
-          edgeBlockedUntil = Date.now() + 30 * 60 * 1000;
-          console.warn("[TTS] Edge blocked/slow, bypassing for 30m:", edgeErr.message);
+          result = await synthesizeGeminiTts(text);
+        } catch (err) {
+          console.warn("[TTS] Gemini TTS failed -> Google fallback:", err.message);
         }
       }
 
-      if (!mp3Buffer) {
-        mp3Buffer = await synthesizeGoogleTts(text);
-        provider = "google";
+      if (!result) {
+        provider = "google-mp3";
+        result = await synthesizeGoogleTts(text);
       }
 
+      console.log(`[TTS] provider=${provider} type=${result.contentType} bytes=${result.buffer.length}`);
       res.writeHead(200, {
-        "Content-Type": "audio/mpeg",
-        "Content-Length": mp3Buffer.length,
+        "Content-Type": result.contentType,
+        "Content-Length": result.buffer.length,
         "X-TTS-Provider": provider
       });
-      return res.end(mp3Buffer);
+      return res.end(result.buffer);
     }
 
     return sendJson(res, 404, { error: "Not found" });
@@ -193,5 +237,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`[Noe Hybrid Proxy] Listening on port ${PORT} | model=${GEMINI_MODEL}`);
+  console.log(`[Noe Hybrid Proxy] Listening on port ${PORT} | chat=${GEMINI_MODEL} | tts=${GEMINI_TTS_MODEL}`);
 });
