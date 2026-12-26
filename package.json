@@ -1,11 +1,14 @@
 {
   "name": "noe-proxy",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
-    "msedge-tts": "^1.2.10"
+    "msedge-tts": "2.1.1"
   }
 }
