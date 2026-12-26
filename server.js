@@ -7,13 +7,13 @@ try {
   MsEdgeTTS = pkg.MsEdgeTTS;
   OUTPUT_FORMAT = pkg.OUTPUT_FORMAT;
 } catch (err) {
-  console.warn("[TTS] msedge-tts unavailable, clients will use Android TTS fallback:", err.message);
+  console.warn("[TTS] msedge-tts unavailable, using Google TTS fallback");
 }
 
 const PORT = process.env.PORT || 8080;
 const API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-const MAX_BODY_BYTES = 15 * 1024 * 1024; // 15MB
+const MAX_BODY_BYTES = 15 * 1024 * 1024;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -43,10 +43,7 @@ function sendJson(res, status, obj) {
 }
 
 async function synthesizeEdgeTts(text) {
-  if (!MsEdgeTTS || !OUTPUT_FORMAT) {
-    throw new Error("msedge-tts not loaded");
-  }
-
+  if (!MsEdgeTTS || !OUTPUT_FORMAT) throw new Error("msedge-tts not loaded");
   const hasBurmese = /[\u1000-\u109F]/.test(text);
   const voice = hasBurmese ? "my-MM-NilarNeural" : "en-US-AvaNeural";
 
@@ -54,17 +51,16 @@ async function synthesizeEdgeTts(text) {
   await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
 
   return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("TTS timeout")), 9000);
+    const timer = setTimeout(() => reject(new Error("Edge-TTS timeout")), 6000);
     const result = tts.toStream(text);
     const stream = result && result.audioStream ? result.audioStream : result;
     const chunks = [];
-
     stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
     stream.on("end", () => {
       clearTimeout(timer);
       try { tts.close(); } catch (_) {}
       const buf = Buffer.concat(chunks);
-      if (buf.length < 200) reject(new Error("Empty TTS buffer"));
+      if (buf.length < 200) reject(new Error("Empty Edge-TTS buffer"));
       else resolve(buf);
     });
     stream.on("error", (err) => {
@@ -73,6 +69,38 @@ async function synthesizeEdgeTts(text) {
       reject(err);
     });
   });
+}
+
+function splitChunks(text, maxLen = 170) {
+  const parts = [];
+  let remaining = text.trim();
+  while (remaining.length > maxLen) {
+    let cut = remaining.lastIndexOf(" ", maxLen);
+    if (cut < 40) cut = maxLen;
+    parts.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+  if (remaining) parts.push(remaining);
+  return parts;
+}
+
+async function synthesizeGoogleTts(text) {
+  const lang = /[\u1000-\u109F]/.test(text) ? "my" : "en";
+  const chunks = splitChunks(text, 170);
+  const buffers = [];
+
+  for (const chunk of chunks) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&q=${encodeURIComponent(chunk)}`;
+    const resp = await fetch(url, {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
+    });
+    if (!resp.ok) throw new Error(`Google TTS HTTP ${resp.status}`);
+    const arrBuf = await resp.arrayBuffer();
+    buffers.push(Buffer.from(arrBuf));
+  }
+  const merged = Buffer.concat(buffers);
+  if (merged.length < 200) throw new Error("Empty Google TTS audio");
+  return merged;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -84,23 +112,19 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: "noe-hybrid-proxy",
         model: GEMINI_MODEL,
-        ttsReady: Boolean(MsEdgeTTS)
+        ttsFallback: "edge+google"
       });
     }
 
     if (req.method === "POST" && urlPath === "/api/chat") {
-      if (!API_KEY) {
-        return sendJson(res, 500, { error: "GEMINI_API_KEY not configured on Railway" });
-      }
+      if (!API_KEY) return sendJson(res, 500, { error: "GEMINI_API_KEY missing" });
       const rawBody = await readBody(req);
       const targetUrl = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(API_KEY)}`;
-
       const upstream = await fetch(targetUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: rawBody
       });
-
       const upstreamText = await upstream.text();
       res.writeHead(upstream.status, { "Content-Type": "application/json; charset=utf-8" });
       return res.end(upstreamText);
@@ -110,21 +134,21 @@ const server = http.createServer(async (req, res) => {
       const rawBody = await readBody(req);
       const parsed = JSON.parse(rawBody || "{}");
       const text = String(parsed.text || "").trim();
-      if (!text) {
-        return sendJson(res, 400, { error: "Missing text" });
+      if (!text) return sendJson(res, 400, { error: "Missing text" });
+
+      let mp3Buffer = null;
+      try {
+        mp3Buffer = await synthesizeEdgeTts(text);
+      } catch (edgeErr) {
+        console.warn("[TTS] Edge failed, falling back to Google TTS:", edgeErr.message);
+        mp3Buffer = await synthesizeGoogleTts(text);
       }
 
-      try {
-        const mp3Buffer = await synthesizeEdgeTts(text);
-        res.writeHead(200, {
-          "Content-Type": "audio/mpeg",
-          "Content-Length": mp3Buffer.length
-        });
-        return res.end(mp3Buffer);
-      } catch (ttsErr) {
-        console.warn("[TTS] Edge-TTS failed:", ttsErr.message);
-        return sendJson(res, 502, { error: ttsErr.message });
-      }
+      res.writeHead(200, {
+        "Content-Type": "audio/mpeg",
+        "Content-Length": mp3Buffer.length
+      });
+      return res.end(mp3Buffer);
     }
 
     return sendJson(res, 404, { error: "Not found" });
