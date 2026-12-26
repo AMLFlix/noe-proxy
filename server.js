@@ -6,14 +6,15 @@ try {
   const pkg = require("msedge-tts");
   MsEdgeTTS = pkg.MsEdgeTTS;
   OUTPUT_FORMAT = pkg.OUTPUT_FORMAT;
-} catch (err) {
-  console.warn("[TTS] msedge-tts unavailable, using Google TTS fallback");
-}
+} catch (_) {}
 
 const PORT = process.env.PORT || 8080;
 const API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
+
+// Circuit breaker: skip Edge-TTS for 30 mins after a failure so replies never stall 6s
+let edgeBlockedUntil = 0;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -51,7 +52,7 @@ async function synthesizeEdgeTts(text) {
   await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
 
   return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Edge-TTS timeout")), 6000);
+    const timer = setTimeout(() => reject(new Error("Edge-TTS timeout")), 2200);
     const result = tts.toStream(text);
     const stream = result && result.audioStream ? result.audioStream : result;
     const chunks = [];
@@ -60,7 +61,7 @@ async function synthesizeEdgeTts(text) {
       clearTimeout(timer);
       try { tts.close(); } catch (_) {}
       const buf = Buffer.concat(chunks);
-      if (buf.length < 800) reject(new Error(`Edge-TTS too small (${buf.length}b)`));
+      if (buf.length < 800) reject(new Error("Edge-TTS empty"));
       else resolve(buf);
     });
     stream.on("error", (err) => {
@@ -87,19 +88,21 @@ function splitChunks(text, maxLen = 170) {
 async function synthesizeGoogleTts(text) {
   const lang = /[\u1000-\u109F]/.test(text) ? "my" : "en";
   const chunks = splitChunks(text, 170);
-  const buffers = [];
 
-  for (const chunk of chunks) {
-    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&q=${encodeURIComponent(chunk)}`;
-    const resp = await fetch(url, {
-      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
-    });
-    if (!resp.ok) throw new Error(`Google TTS HTTP ${resp.status}`);
-    const arrBuf = await resp.arrayBuffer();
-    buffers.push(Buffer.from(arrBuf));
-  }
+  // Fetch all chunks in parallel for minimum latency
+  const buffers = await Promise.all(
+    chunks.map(async (chunk) => {
+      const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&q=${encodeURIComponent(chunk)}`;
+      const resp = await fetch(url, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }
+      });
+      if (!resp.ok) throw new Error(`Google TTS HTTP ${resp.status}`);
+      return Buffer.from(await resp.arrayBuffer());
+    })
+  );
+
   const merged = Buffer.concat(buffers);
-  if (merged.length < 800) throw new Error("Empty Google TTS audio");
+  if (merged.length < 400) throw new Error("Empty Google TTS audio");
   return merged;
 }
 
@@ -112,7 +115,8 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: "noe-hybrid-proxy",
         model: GEMINI_MODEL,
-        ttsFallback: "edge+google"
+        fastTts: true,
+        edgeSkipped: Date.now() < edgeBlockedUntil
       });
     }
 
@@ -137,19 +141,27 @@ const server = http.createServer(async (req, res) => {
       if (!text) return sendJson(res, 400, { error: "Missing text" });
 
       let mp3Buffer = null;
-      let provider = "edge";
-      try {
-        mp3Buffer = await synthesizeEdgeTts(text);
-      } catch (edgeErr) {
-        provider = "google";
-        console.warn("[TTS] Edge failed -> Google fallback:", edgeErr.message);
-        mp3Buffer = await synthesizeGoogleTts(text);
+      let provider = "google";
+
+      if (MsEdgeTTS && Date.now() >= edgeBlockedUntil) {
+        try {
+          mp3Buffer = await synthesizeEdgeTts(text);
+          provider = "edge";
+        } catch (edgeErr) {
+          edgeBlockedUntil = Date.now() + 30 * 60 * 1000;
+          console.warn("[TTS] Edge blocked/slow, bypassing for 30m:", edgeErr.message);
+        }
       }
 
-      console.log(`[TTS] provider=${provider} bytes=${mp3Buffer.length}`);
+      if (!mp3Buffer) {
+        mp3Buffer = await synthesizeGoogleTts(text);
+        provider = "google";
+      }
+
       res.writeHead(200, {
         "Content-Type": "audio/mpeg",
-        "Content-Length": mp3Buffer.length
+        "Content-Length": mp3Buffer.length,
+        "X-TTS-Provider": provider
       });
       return res.end(mp3Buffer);
     }
