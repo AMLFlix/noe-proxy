@@ -13,7 +13,6 @@ const API_KEY = process.env.GEMINI_API_KEY;
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
 
-// Circuit breaker: skip Edge-TTS for 30 mins after a failure so replies never stall 6s
 let edgeBlockedUntil = 0;
 
 function readBody(req) {
@@ -72,13 +71,34 @@ async function synthesizeEdgeTts(text) {
   });
 }
 
-function splitChunks(text, maxLen = 170) {
+// Burmese-safe splitter: never cuts inside a Burmese syllable/combining mark
+function splitBurmeseSafeChunks(text, maxLen = 195) {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return [clean];
+
   const parts = [];
-  let remaining = text.trim();
+  let remaining = clean;
   while (remaining.length > maxLen) {
-    let cut = remaining.lastIndexOf(" ", maxLen);
-    if (cut < 40) cut = maxLen;
-    parts.push(remaining.slice(0, cut).trim());
+    const slice = remaining.slice(0, maxLen);
+    let cut = Math.max(
+      slice.lastIndexOf("။"),
+      slice.lastIndexOf("၊"),
+      slice.lastIndexOf("."),
+      slice.lastIndexOf("?"),
+      slice.lastIndexOf("!"),
+      slice.lastIndexOf(" ")
+    );
+    if (cut < 30) {
+      // Avoid cutting before Myanmar combining marks (U+102B..U+103F)
+      cut = maxLen;
+      while (cut > 30 && /[\u102B-\u103F\u1056-\u1059]/.test(remaining[cut])) {
+        cut--;
+      }
+    } else {
+      cut += 1;
+    }
+    const piece = remaining.slice(0, cut).trim();
+    if (piece) parts.push(piece);
     remaining = remaining.slice(cut).trim();
   }
   if (remaining) parts.push(remaining);
@@ -87,9 +107,8 @@ function splitChunks(text, maxLen = 170) {
 
 async function synthesizeGoogleTts(text) {
   const lang = /[\u1000-\u109F]/.test(text) ? "my" : "en";
-  const chunks = splitChunks(text, 170);
+  const chunks = splitBurmeseSafeChunks(text, 195);
 
-  // Fetch all chunks in parallel for minimum latency
   const buffers = await Promise.all(
     chunks.map(async (chunk) => {
       const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&q=${encodeURIComponent(chunk)}`;
@@ -115,7 +134,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: "noe-hybrid-proxy",
         model: GEMINI_MODEL,
-        fastTts: true,
+        smoothTts: true,
         edgeSkipped: Date.now() < edgeBlockedUntil
       });
     }
